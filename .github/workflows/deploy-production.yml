@@ -194,7 +194,7 @@ jobs:
           done
 
       - name: Create GitHub Release
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             await github.rest.repos.createRelease({
