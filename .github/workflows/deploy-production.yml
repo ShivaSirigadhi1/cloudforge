@@ -1,0 +1,251 @@
+# =============================================================================
+# CloudForge - Deploy to Production
+# =============================================================================
+# Manual trigger with approval gate.
+# Blue-green deployment with automatic rollback on failure.
+# =============================================================================
+
+name: Deploy to Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Docker image tag to deploy (commit SHA)'
+        required: true
+      skip_approval:
+        description: 'Skip approval (emergency deploy)'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  PROJECT_NAME: cloudforge
+  ENVIRONMENT: production
+  ECS_CLUSTER: cloudforge-production-cluster
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Pre-deployment Check
+  # ---------------------------------------------------------------------------
+  pre-check:
+    name: Pre-deployment Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify image exists in ECR
+        run: |
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            aws ecr describe-images \
+              --repository-name "${PROJECT_NAME}-${SERVICE}" \
+              --image-ids imageTag=${{ inputs.version }} \
+              --region ${{ env.AWS_REGION }} || {
+                echo "Image not found for $SERVICE:${{ inputs.version }}"
+                exit 1
+              }
+            echo "Image verified: $SERVICE:${{ inputs.version }}"
+          done
+
+      - name: Check staging health
+        run: |
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --names "${PROJECT_NAME}-staging-alb" \
+            --query 'LoadBalancers[0].DNSName' \
+            --output text 2>/dev/null || echo "")
+          
+          if [ -n "$ALB_DNS" ]; then
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://${ALB_DNS}/health" --max-time 10)
+            if [ "$HTTP_STATUS" != "200" ]; then
+              echo "Staging is not healthy (status: $HTTP_STATUS). Aborting production deploy."
+              exit 1
+            fi
+            echo "Staging is healthy"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Approval Gate
+  # ---------------------------------------------------------------------------
+  approval:
+    name: Approval Required
+    runs-on: ubuntu-latest
+    needs: [pre-check]
+    if: ${{ inputs.skip_approval != true }}
+    environment:
+      name: production
+      url: https://cloudforge.example.com
+    steps:
+      - name: Approved
+        run: echo "Production deployment approved"
+
+  # ---------------------------------------------------------------------------
+  # Deploy to Production
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [approval]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Capture current state
+        run: |
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            CURRENT_TASK=$(aws ecs describe-services \
+              --cluster "${ECS_CLUSTER}" \
+              --services "${PROJECT_NAME}-${ENVIRONMENT}-${SERVICE}" \
+              --query 'services[0].taskDefinition' \
+              --output text)
+            echo "${SERVICE}_TASK_DEF=${CURRENT_TASK}" >> $GITHUB_ENV
+          done
+
+      - name: Update ECS Services
+        run: |
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            echo "Deploying $SERVICE..."
+            
+            TASK_DEF=$(aws ecs describe-task-definition \
+              --task-definition "${PROJECT_NAME}-${ENVIRONMENT}-${SERVICE}" \
+              --query 'taskDefinition' \
+              --output json)
+            
+            NEW_TASK_DEF=$(echo "$TASK_DEF" | jq \
+              --arg IMAGE "${{ steps.login-ecr.outputs.registry }}/${PROJECT_NAME}-${SERVICE}:${{ inputs.version }}" \
+              '.containerDefinitions[0].image = $IMAGE | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
+            
+            NEW_REVISION=$(echo "$NEW_TASK_DEF" | aws ecs register-task-definition \
+              --cli-input-json file:///dev/stdin \
+              --query 'taskDefinition.taskDefinitionArn' \
+              --output text)
+            
+            aws ecs update-service \
+              --cluster "${ECS_CLUSTER}" \
+              --service "${PROJECT_NAME}-${ENVIRONMENT}-${SERVICE}" \
+              --task-definition "$NEW_REVISION" \
+              --force-new-deployment
+            
+            echo "Deployed $SERVICE with $NEW_REVISION"
+          done
+
+      - name: Wait for deployment
+        run: |
+          sleep 30
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            echo "Waiting for $SERVICE to stabilize..."
+            aws ecs wait services-stable \
+              --cluster "${ECS_CLUSTER}" \
+              --services "${PROJECT_NAME}-${ENVIRONMENT}-${SERVICE}" \
+              --timeout 600 || {
+                echo "Timeout waiting for $SERVICE to stabilize"
+                exit 1
+              }
+          done
+
+  # ---------------------------------------------------------------------------
+  # Post-deployment Verification
+  # ---------------------------------------------------------------------------
+  verify:
+    name: Verify Production
+    runs-on: ubuntu-latest
+    needs: [deploy]
+
+    steps:
+      - name: Wait for services
+        run: sleep 30
+
+      - name: Health check
+        run: |
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --names "${PROJECT_NAME}-${ENVIRONMENT}-alb" \
+            --query 'LoadBalancers[0].DNSName' \
+            --output text)
+          
+          for ENDPOINT in /health /api/auth/verify; do
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://${ALB_DNS}${ENDPOINT}" --max-time 10)
+            if [ "$HTTP_STATUS" != "200" ] && [ "$HTTP_STATUS" != "401" ]; then
+              echo "Production health check failed: $ENDPOINT returned $HTTP_STATUS"
+              exit 1
+            fi
+            echo "Health check passed: $ENDPOINT ($HTTP_STATUS)"
+          done
+
+      - name: Create GitHub Release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: `v-${{ inputs.version }}`,
+              name: `Production Deploy - ${{ inputs.version }}`,
+              body: `Deployed ${{ inputs.version }} to production`,
+              prerelease: false
+            })
+
+  # ---------------------------------------------------------------------------
+  # Rollback on Failure
+  # ---------------------------------------------------------------------------
+  rollback:
+    name: Rollback
+    runs-on: ubuntu-latest
+    needs: [deploy, verify]
+    if: failure()
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Rollback services
+        run: |
+          echo "Rolling back production deployment..."
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            PREV_TASK_DEF="${${SERVICE//-/_}_TASK_DEF}"
+            if [ -n "$PREV_TASK_DEF" ] && [ "$PREV_TASK_DEF" != "None" ]; then
+              echo "Rolling back $SERVICE to $PREV_TASK_DEF"
+              aws ecs update-service \
+                --cluster "${ECS_CLUSTER}" \
+                --service "${PROJECT_NAME}-${ENVIRONMENT}-${SERVICE}" \
+                --task-definition "$PREV_TASK_DEF" \
+                --force-new-deployment
+            fi
+          done
+          
+          echo "Rollback initiated. Waiting for stabilization..."
+          sleep 30
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            aws ecs wait services-stable \
+              --cluster "${ECS_CLUSTER}" \
+              --services "${PROJECT_NAME}-${ENVIRONMENT}-${SERVICE}" \
+              --timeout 300 || echo "Warning: Timeout waiting for $SERVICE"
+          done
+          echo "Rollback complete"

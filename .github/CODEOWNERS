@@ -1,0 +1,18 @@
+# =============================================================================
+# CloudForge - CODEOWNERS
+# =============================================================================
+# Define code ownership for automatic review assignment.
+# =============================================================================
+
+# Default owners for everything
+* @your-username
+
+# Infrastructure
+/infrastructure/ @your-username
+/.github/ @your-username
+
+# Services
+/services/api-gateway/ @your-username
+/services/auth-service/ @your-username
+/services/user-service/ @your-username
+/services/notification-service/ @your-username

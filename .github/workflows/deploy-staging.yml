@@ -1,0 +1,128 @@
+# =============================================================================
+# CloudForge - Deploy to Staging
+# =============================================================================
+# Auto-deploys to staging on merge to main.
+# Includes health check verification after deployment.
+# =============================================================================
+
+name: Deploy to Staging
+
+on:
+  workflow_run:
+    workflows: ["CI Pipeline"]
+    branches: [main]
+    types: [completed]
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  PROJECT_NAME: cloudforge
+  ENVIRONMENT: staging
+  ECS_CLUSTER: cloudforge-staging-cluster
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Deploy to Staging
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Update ECS Services
+        run: |
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            echo "Deploying $SERVICE..."
+            
+            # Get current task definition
+            TASK_DEF=$(aws ecs describe-task-definition \
+              --task-definition "${PROJECT_NAME}-${ENVIRONMENT}-${SERVICE}" \
+              --query 'taskDefinition' \
+              --output json)
+            
+            # Update image tag
+            NEW_TASK_DEF=$(echo "$TASK_DEF" | jq \
+              --arg IMAGE "${{ steps.login-ecr.outputs.registry }}/${PROJECT_NAME}-${SERVICE}:${{ github.sha }}" \
+              '.containerDefinitions[0].image = $IMAGE | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
+            
+            # Register new task definition
+            NEW_REVISION=$(echo "$NEW_TASK_DEF" | aws ecs register-task-definition \
+              --cli-input-json file:///dev/stdin \
+              --query 'taskDefinition.taskDefinitionArn' \
+              --output text)
+            
+            # Update service
+            aws ecs update-service \
+              --cluster "${ECS_CLUSTER}" \
+              --service "${PROJECT_NAME}-${ENVIRONMENT}-${SERVICE}" \
+              --task-definition "$NEW_REVISION" \
+              --force-new-deployment
+            
+            echo "Deployed $SERVICE with $NEW_REVISION"
+          done
+
+      - name: Wait for deployment
+        run: |
+          sleep 30
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            echo "Checking $SERVICE..."
+            aws ecs wait services-stable \
+              --cluster "${ECS_CLUSTER}" \
+              --services "${PROJECT_NAME}-${ENVIRONMENT}-${SERVICE}" \
+              --timeout 300 || echo "Timeout waiting for $SERVICE"
+          done
+
+  # ---------------------------------------------------------------------------
+  # Health Check
+  # ---------------------------------------------------------------------------
+  health-check:
+    name: Verify Health
+    runs-on: ubuntu-latest
+    needs: [deploy]
+
+    steps:
+      - name: Wait for services to stabilize
+        run: sleep 15
+
+      - name: Check health endpoints
+        run: |
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --names "${PROJECT_NAME}-${ENVIRONMENT}-alb" \
+            --query 'LoadBalancers[0].DNSName' \
+            --output text)
+          
+          for ENDPOINT in /health; do
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://${ALB_DNS}${ENDPOINT}")
+            if [ "$HTTP_STATUS" != "200" ]; then
+              echo "Health check failed with status $HTTP_STATUS"
+              exit 1
+            fi
+            echo "Health check passed: $HTTP_STATUS"
+          done
+
+      - name: Notify deployment
+        if: success()
+        run: echo "Staging deployment successful for ${{ github.sha }}"
+
+      - name: Notify failure
+        if: failure()
+        run: |
+          echo "Staging deployment failed for ${{ github.sha }}"
+          exit 1

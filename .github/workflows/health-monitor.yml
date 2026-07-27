@@ -1,0 +1,86 @@
+# =============================================================================
+# CloudForge - Scheduled Health Checks
+# =============================================================================
+# Monitors production health every 5 minutes.
+# Creates GitHub issue if services are unhealthy.
+# =============================================================================
+
+name: Health Monitor
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'  # Every 5 minutes
+
+jobs:
+  health-check:
+    name: Production Health Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check service health
+        id: health
+        run: |
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --names "cloudforge-production-alb" \
+            --query 'LoadBalancers[0].DNSName' \
+            --output text 2>/dev/null || echo "")
+          
+          if [ -z "$ALB_DNS" ]; then
+            echo "healthy=false" >> $GITHUB_OUTPUT
+            echo "Could not find ALB"
+            exit 0
+          fi
+          
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://${ALB_DNS}/health" --max-time 10)
+          
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "healthy=false" >> $GITHUB_OUTPUT
+            echo "Health check failed: $HTTP_STATUS"
+          else
+            echo "healthy=true" >> $GITHUB_OUTPUT
+            echo "Health check passed"
+          fi
+
+      - name: Create issue on failure
+        if: steps.health.outputs.healthy == 'false'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'health-alert'
+            });
+            
+            if (issues.data.length === 0) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: '🚨 Production Health Check Failed',
+                body: `Production health check failed at ${new Date().toISOString()}.\n\nPlease investigate immediately.`,
+                labels: ['health-alert', 'production', 'incident']
+              });
+            }
+
+      - name: Close issue on recovery
+        if: steps.health.outputs.healthy == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'health-alert'
+            });
+            
+            for (const issue of issues.data) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                state: 'closed',
+                state_reason: 'completed'
+              });
+            }

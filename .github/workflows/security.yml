@@ -1,0 +1,68 @@
+# =============================================================================
+# CloudForge - Security Scanning
+# =============================================================================
+# Runs Trivy security scan on every PR and on push to main.
+# Scans code and Docker configurations for vulnerabilities.
+# =============================================================================
+
+name: Security Scan
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1'  # Weekly on Monday at 6 AM
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Code Security Scan
+  # ---------------------------------------------------------------------------
+  code-scan:
+    name: Code Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run npm audit
+        run: |
+          npm audit --audit-level=high || true
+
+      - name: Run ESLint security plugin
+        run: |
+          npm install --save-dev eslint-plugin-security
+          npx eslint --plugin security --rule 'security/*: warn' services/**/src/**/*.js || true
+
+  # ---------------------------------------------------------------------------
+  # Infrastructure Security Scan (Terraform)
+  # ---------------------------------------------------------------------------
+  tfsec:
+    name: Terraform Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy config scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'config'
+          scan-ref: 'infrastructure/terraform'
+          format: 'table'
+          exit-code: '0'
+
+  # ---------------------------------------------------------------------------
+  # Secret Detection
+  # ---------------------------------------------------------------------------
+  secrets-scan:
+    name: Secret Detection
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect secrets
+        uses: trufflesecurity/trufflehog@main
+        with:
+          extra_args: --only-verified

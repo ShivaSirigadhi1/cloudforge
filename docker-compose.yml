@@ -1,0 +1,156 @@
+# =============================================================================
+# CloudForge - Docker Compose (Local Development)
+# =============================================================================
+# Usage:
+#   docker-compose up              # Start all services
+#   docker-compose up --build      # Rebuild and start
+#   docker-compose down -v         # Stop and remove volumes
+#   docker-compose logs -f auth    # Follow specific service logs
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # Infrastructure
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: cloudforge-postgres
+    environment:
+      POSTGRES_DB: cloudforge
+      POSTGRES_USER: cloudforge_user
+      POSTGRES_PASSWORD: local_dev_password
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U cloudforge_user -d cloudforge']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: cloudforge-redis
+    ports:
+      - '6379:6379'
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Services
+  # ---------------------------------------------------------------------------
+  auth-service:
+    build:
+      context: ./services/auth-service
+      dockerfile: Dockerfile
+    container_name: cloudforge-auth
+    environment:
+      - NODE_ENV=development
+      - PORT=3001
+      - SERVICE_NAME=auth-service
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=cloudforge
+      - POSTGRES_USER=cloudforge_user
+      - POSTGRES_PASSWORD=local_dev_password
+      - JWT_SECRET=dev-jwt-secret-change-in-production
+    ports:
+      - '3001:3001'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:3001/health']
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  user-service:
+    build:
+      context: ./services/user-service
+      dockerfile: Dockerfile
+    container_name: cloudforge-user
+    environment:
+      - NODE_ENV=development
+      - PORT=3002
+      - SERVICE_NAME=user-service
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=cloudforge
+      - POSTGRES_USER=cloudforge_user
+      - POSTGRES_PASSWORD=local_dev_password
+      - JWT_SECRET=dev-jwt-secret-change-in-production
+    ports:
+      - '3002:3002'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:3002/health']
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  notification-service:
+    build:
+      context: ./services/notification-service
+      dockerfile: Dockerfile
+    container_name: cloudforge-notification
+    environment:
+      - NODE_ENV=development
+      - PORT=3003
+      - SERVICE_NAME=notification-service
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=cloudforge
+      - POSTGRES_USER=cloudforge_user
+      - POSTGRES_PASSWORD=local_dev_password
+    ports:
+      - '3003:3003'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:3003/health']
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  api-gateway:
+    build:
+      context: ./services/api-gateway
+      dockerfile: Dockerfile
+    container_name: cloudforge-gateway
+    environment:
+      - NODE_ENV=development
+      - PORT=3000
+      - SERVICE_NAME=api-gateway
+      - JWT_SECRET=dev-jwt-secret-change-in-production
+      - AUTH_SERVICE_URL=http://auth-service:3001
+      - USER_SERVICE_URL=http://user-service:3002
+      - NOTIFICATION_SERVICE_URL=http://notification-service:3003
+    ports:
+      - '3000:3000'
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      user-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:3000/health']
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  postgres_data:
+  redis_data:

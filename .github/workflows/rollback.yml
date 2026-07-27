@@ -1,0 +1,117 @@
+# =============================================================================
+# CloudForge - Manual Rollback
+# =============================================================================
+# Emergency rollback to a previous version.
+# =============================================================================
+
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to rollback to (commit SHA)'
+        required: true
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+
+concurrency:
+  group: rollback-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  PROJECT_NAME: cloudforge
+
+jobs:
+  rollback:
+    name: Rollback to ${{ inputs.version }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Verify rollback target exists
+        run: |
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            aws ecr describe-images \
+              --repository-name "${PROJECT_NAME}-${SERVICE}" \
+              --image-ids imageTag=${{ inputs.version }} \
+              --region ${{ env.AWS_REGION }} || {
+                echo "Image not found: $SERVICE:${{ inputs.version }}"
+                exit 1
+              }
+          done
+          echo "All images verified for ${{ inputs.version }}"
+
+      - name: Execute rollback
+        run: |
+          ECS_CLUSTER="${PROJECT_NAME}-${{ inputs.environment }}-cluster"
+          
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            echo "Rolling back $SERVICE to ${{ inputs.version }}..."
+            
+            TASK_DEF=$(aws ecs describe-task-definition \
+              --task-definition "${PROJECT_NAME}-${{ inputs.environment }}-${SERVICE}" \
+              --query 'taskDefinition' \
+              --output json)
+            
+            NEW_TASK_DEF=$(echo "$TASK_DEF" | jq \
+              --arg IMAGE "${{ steps.login-ecr.outputs.registry }}/${PROJECT_NAME}-${SERVICE}:${{ inputs.version }}" \
+              '.containerDefinitions[0].image = $IMAGE | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
+            
+            NEW_REVISION=$(echo "$NEW_TASK_DEF" | aws ecs register-task-definition \
+              --cli-input-json file:///dev/stdin \
+              --query 'taskDefinition.taskDefinitionArn' \
+              --output text)
+            
+            aws ecs update-service \
+              --cluster "$ECS_CLUSTER" \
+              --service "${PROJECT_NAME}-${{ inputs.environment }}-${SERVICE}" \
+              --task-definition "$NEW_REVISION" \
+              --force-new-deployment
+            
+            echo "Rolled back $SERVICE to $NEW_REVISION"
+          done
+
+      - name: Wait for rollback
+        run: |
+          ECS_CLUSTER="${PROJECT_NAME}-${{ inputs.environment }}-cluster"
+          sleep 30
+          for SERVICE in api-gateway auth-service user-service notification-service; do
+            echo "Waiting for $SERVICE to stabilize..."
+            aws ecs wait services-stable \
+              --cluster "$ECS_CLUSTER" \
+              --services "${PROJECT_NAME}-${{ inputs.environment }}-${SERVICE}" \
+              --timeout 300 || echo "Warning: Timeout waiting for $SERVICE"
+          done
+
+      - name: Verify rollback
+        run: |
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --names "${PROJECT_NAME}-${{ inputs.environment }}-alb" \
+            --query 'LoadBalancers[0].DNSName' \
+            --output text)
+          
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://${ALB_DNS}/health" --max-time 10)
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Rollback verification failed (status: $HTTP_STATUS)"
+            exit 1
+          fi
+          echo "Rollback verified: services are healthy"
