@@ -3,13 +3,13 @@
 # =============================================================================
 
 # Stage 1: Dependencies
-FROM node:22-alpine AS deps
+FROM node:26-alpine AS deps
 WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci --only=production
 
 # Stage 2: Production
-FROM node:22-alpine AS production
+FROM node:26-alpine AS production
 WORKDIR /app
 
 RUN addgroup -g 1001 -S appgroup && \
